@@ -85,10 +85,10 @@ def check_root_merge(output, files):
                                macro + "(" + json.dumps(output) + "," + json.dumps(file_list.name) + ")"]).returncode
 
 
-def merge_root(output, pattern, checkpoint):
-    files = sorted(glob.glob(pattern))
+def merge_root(output, files, checkpoint):
+    files = sorted(files)
     if not files:
-        print("No ROOT inputs match " + pattern)
+        print("No ROOT inputs for " + output)
         return 1
     if os.path.isfile(checkpoint) and os.path.isfile(output):
         if check_root_merge(output, files) == 0:
@@ -114,9 +114,30 @@ def bash_root(name_map, path, mc_dir):
 
     checkpointpath = root_path + "/.checkpoints/root/"
 
+    flat_files = defaultdict(list)
+    with os.scandir(os.path.join(mc_dir, "root")) as entries:
+        for entry in entries:
+            if entry.name.endswith(".root") and entry.is_file():
+                group = get_entry(entry.name)
+                if group is not None:
+                    flat_files[group].append(entry.path)
+
     for dir_type in name_map.keys():
         print(f"Path: {path}    dir_type: {dir_type}")
-        if not isinstance(dir_type,str):
+        if isinstance(dir_type, tuple):
+            # Files directly under root/ are grouped by (prefix, suffix).
+            prefix, suffix = dir_type
+            os.makedirs(path, exist_ok=True)
+            os.makedirs(checkpointpath, exist_ok=True)
+            for run in sorted(name_map[dir_type]["run_nums"]):
+                name = prefix + run + suffix
+                checkpoint = os.path.join(checkpointpath, name + ".done")
+                files = flat_files[(prefix, run, suffix)]
+                success = merge_root(os.path.join(path, name), files, checkpoint)
+                if success != 0:
+                    return success
+                with open(checkpoint, "a"):
+                    pass
             continue
         subprocess.run([f"mkdir -p {path + dir_type}"], shell=True)
         subprocess.run([f"mkdir -p {checkpointpath + dir_type}"], shell=True)
@@ -129,7 +150,7 @@ def bash_root(name_map, path, mc_dir):
                 for run in name_map["trees"][tup]["run_nums"]:
                     # success = subprocess.run([f"/home/mcwrap/tools/hadd -v 1 -f {path + '/' + dir_type + '/' +  fold_name + '/' + tup[0] + run + tup[1]} {mc_dir + '/' + 'root' + '/' +  dir_type + '/' + tup[0]+run}*{tup[1]}"], shell=True)
                     success = merge_root(path + '/' + dir_type + '/' + fold_name + '/' + tup[0] + run + tup[1],
-                                         mc_dir + '/root/' + dir_type + '/' + tup[0] + run + '*' + tup[1],
+                                         glob.glob(mc_dir + '/root/' + dir_type + '/' + tup[0] + run + '*' + tup[1]),
                                          checkpointpath + '/' + dir_type + '/' + fold_name + '/' + tup[0] + run + tup[1] + '.done')
                     # success = subprocess.run([f"/home/mcwrap/sw/root-6.32.20-gcc11.5.0/bin/hadd -v 1 -f {path + '/' + dir_type + '/' +  fold_name + '/' + tup[0] + run + tup[1]} {mc_dir + '/' + 'root' + '/' +  dir_type + '/' + tup[0]+run}*{tup[1]}"], shell=True)
                     if success != 0:
@@ -153,7 +174,7 @@ def bash_root(name_map, path, mc_dir):
                 for run in name_map[dir_type][tup]["run_nums"]:
                     # success = subprocess.run([f"/home/mcwrap/tools/hadd -v 1 -f {path + '/' + dir_type + '/' +  tup[0] + run + tup[1]} {mc_dir + '/' + 'root' + '/' +  dir_type + '/' + tup[0]+run}*{tup[1]}"], shell=True)
                     success = merge_root(path + '/' + dir_type + '/' + tup[0] + run + tup[1],
-                                         mc_dir + '/root/' + dir_type + '/' + tup[0] + run + '*' + tup[1],
+                                         glob.glob(mc_dir + '/root/' + dir_type + '/' + tup[0] + run + '*' + tup[1]),
                                          checkpointpath + '/' + dir_type + '/' + tup[0] + run + tup[1] + '.done')
                     # success = subprocess.run([f"/home/mcwrap/sw/root-6.32.20-gcc11.5.0/bin/hadd -v 1 -f {path + '/' + dir_type + '/' +  tup[0] + run + tup[1]} {mc_dir + '/' + 'root' + '/' +  dir_type + '/' + tup[0]+run}*{tup[1]}"], shell=True)
                     if success != 0:
@@ -460,19 +481,24 @@ def bundle_project(args):
     print("dir_type",dir_type)
 
     print(name_map.keys())
-    bundle_success = bundle(name_map[dir_type], args.input_path.rstrip(os.sep), args.tempdir, args.hddm)
+    # The bundler consumes directories. Leave loose job files in the input
+    # directory and count only the directory outputs during validation.
+    project_files = {
+        key: value for key, value in name_map[dir_type].items() if isinstance(key, str)
+    }
+    bundle_success = bundle(project_files, args.input_path.rstrip(os.sep), args.tempdir, args.hddm)
     if bundle_success != 0:
         print(f"Bundling failed with error code {bundle_success}; keeping inputs and staged files.")
         return 2
     staged_output = os.path.join(args.tempdir, "output")
-    if not check_success(name_map, staged_output) or original_files != input_snapshot(args.input_path):
+    if not check_success(project_files, staged_output) or original_files != input_snapshot(args.input_path):
         print("Staged output validation failed or inputs changed; keeping inputs and staged files.")
         return 3
     move_success = move(args.input_path, args.tempdir, args.output_path)
     if move_success != 0:
         print(f"Publishing failed with error code {move_success}; keeping inputs and staged files.")
         return 4
-    if not check_success(name_map, args.output_path) or original_files != input_snapshot(args.input_path):
+    if not check_success(project_files, args.output_path) or original_files != input_snapshot(args.input_path):
         print("Published output validation failed or inputs changed; keeping inputs.")
         return 3
     print("Bundling and moving completed succesfully")
