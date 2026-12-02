@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 ##########################################################################################################################
 #
-# MCHeldReasons.py -- report HTCondor's JobStatus/HoldReason for every attempt currently Running or Held
+# MCHeldReasons.py -- report HTCondor's JobStatus/HoldReason for every attempt currently Held
 #
-#   Finds Attempts with Status 2 (Running) or 5 (Held) on this submit host (condor_history does not apply here: these
-#   jobs are still queued), asks condor_q for each one's JobStatus/HoldReason/HoldReasonCode, and writes a single text
-#   report, then ships it the same way MCFailedLogs.py ships its tarball (scp to LOGS_DEST).
+#   Finds Attempts with Status 5 (Held) on this submit host, optionally only those created in a window (condor_history
+#   does not apply here: these jobs are still queued), asks condor_q for each one's JobStatus/HoldReason/HoldReasonCode,
+#   and writes a single text report, then ships it the same way MCFailedLogs.py ships its tarball (scp to LOGS_DEST).
 #
 #   Run on the submit host (it needs condor_q). Companion to MCFailedLogs.py; invoked the same way by
 #   MCLogLibrarian.py for LogRequests rows with Kind='held_reasons'.
 #
 #   Examples:
-#     MCHeldReasons.py                      every running/held attempt on this host
-#     MCHeldReasons.py --any-host           every running/held attempt regardless of SubmitHost
+#     MCHeldReasons.py                      every held attempt on this host
+#     MCHeldReasons.py --since "2026-12-01 10:00"   held attempts created since then
+#     MCHeldReasons.py --any-host           every held attempt regardless of SubmitHost
 #     MCHeldReasons.py --dry-run            print the report, write and ship nothing
 #
 ##########################################################################################################################
@@ -25,6 +26,7 @@ import socket
 import subprocess
 import sys
 import time
+from datetime import datetime
 
 import MySQLdb
 import MySQLdb.cursors
@@ -38,6 +40,7 @@ LOGS_DEST = runner_name + "@ifarm2401:/group/halld/www/halldweb-rh9/html/REQUEST
 QUERY_ATTRS = ["ClusterId", "ProcId", "JobStatus", "HoldReason", "HoldReasonCode", "HoldReasonSubCode",
                "Owner", "Cmd", "Args", "Iwd", "EnteredCurrentStatus"]
 JOB_STATUS = {1: "Idle", 2: "Running", 3: "Removed", 4: "Completed", 5: "Held", 6: "Transferring", 7: "Suspended"}
+TIME_FMT = "%Y-%m-%d %H:%M"
 MAX_EXPLICIT_CLUSTERS = 200  # above this the condor_q constraint becomes a ClusterId range
 
 
@@ -58,11 +61,18 @@ def run_cmd(args, timeout=None):
 
 ######################################################### DATABASE #########################################################
 
-def fetch_attempts(cur, any_host):
+def fetch_attempts(cur, any_host, since, until):
     sql = ("SELECT a.ID, a.Job_ID, j.Project_ID, a.BatchJobID, a.SubmitHost, a.Status, a.Start_Time "
            "FROM Attempts a JOIN Jobs j ON j.ID = a.Job_ID "
-           "WHERE a.BatchSystem = 'OSG' AND a.Status IN ('2', '5') AND a.BatchJobID IS NOT NULL")
+           "WHERE a.BatchSystem = 'OSG' AND a.BatchJobID IS NOT NULL AND a.Status = '5'")
     params = []
+    # held attempts linger indefinitely, so (like the Dashboard KPI) only those created in the window count
+    if since:
+        sql += " AND a.Creation_Time >= %s"
+        params.append(since)
+    if until:
+        sql += " AND a.Creation_Time < %s"
+        params.append(until)
     if not any_host:
         names = sorted({socket.gethostname(), socket.gethostname().split(".")[0], socket.getfqdn()})
         sql += " AND a.SubmitHost IN (" + ",".join(["%s"] * len(names)) + ")"
@@ -132,13 +142,20 @@ def format_entry(a, ad):
     return "\n".join(lines)
 
 
-def write_result(path, **result):
-    if not path:
+def write_result(json_path, **result):
+    if not json_path:
         return
-    tmp = path + ".tmp"
+    tmp = json_path + ".tmp"
     with open(tmp, "w") as fh:
         json.dump(result, fh, default=str)
-    os.replace(tmp, path)
+    os.replace(tmp, json_path)
+
+
+def parse_time(s):
+    try:
+        return datetime.strptime(s, TIME_FMT)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected \"YYYY-MM-DD HH:MM\" (JLab local time), got %r" % s)
 
 
 def default_name(tag):
@@ -150,9 +167,11 @@ def default_name(tag):
 ########################################################### MAIN ###########################################################
 
 def main():
-    ap = argparse.ArgumentParser(description="Report condor_q's JobStatus/HoldReason for every running/held attempt.")
+    ap = argparse.ArgumentParser(description="Report condor_q's JobStatus/HoldReason for every held attempt.")
     ap.add_argument("--any-host", action="store_true",
                      help="include attempts submitted from other hosts (their jobs are not in this schedd's queue)")
+    ap.add_argument("--since", type=parse_time, help="only held attempts created at/after this, \"YYYY-MM-DD HH:MM\"")
+    ap.add_argument("--until", type=parse_time, help="only held attempts created before this, \"YYYY-MM-DD HH:MM\"")
     ap.add_argument("--out", help="destination text file (default ./<tag>_held.txt)")
     ap.add_argument("--dry-run", action="store_true", help="print the report, write and ship nothing")
     ap.add_argument("--send-to", default=LOGS_DEST, help="scp destination for the report (default %s)" % LOGS_DEST)
@@ -160,15 +179,19 @@ def main():
     ap.add_argument("--tag", help="prefix for the default file name (e.g. R42)")
     ap.add_argument("--result-json", help="write a JSON summary (counts, path, remote path) here on success")
     args = ap.parse_args()
+    if args.since and args.until and args.since >= args.until:
+        sys.exit("--since must be before --until")
 
     cnx = MySQLdb.connect(host=dbhost, user=dbuser, db=dbname)
     cur = cnx.cursor(MySQLdb.cursors.DictCursor)
-    attempts = fetch_attempts(cur, args.any_host)
+    attempts = fetch_attempts(cur, args.any_host, args.since, args.until)
     cnx.close()
-    running = sum(1 for a in attempts if str(a["Status"]) == "2")
-    held = sum(1 for a in attempts if str(a["Status"]) == "5")
-    log("%d running/held attempts (%d running, %d held)%s" %
-        (len(attempts), running, held, "" if args.any_host else " on " + socket.gethostname()))
+    held = len(attempts)
+    window = ""
+    if args.since or args.until:
+        window = ", created %s .. %s" % (args.since.strftime(TIME_FMT) if args.since else "start",
+                                         args.until.strftime(TIME_FMT) if args.until else "now")
+    log("%d held attempts%s%s" % (held, "" if args.any_host else " on " + socket.gethostname(), window))
     if not attempts:
         write_result(args.result_json, attempts=0, running=0, held=0, found=0, missing=0)
         return
@@ -178,9 +201,9 @@ def main():
     ads = condor_q_ads(attempts, 300)
 
     found = sum(1 for a in attempts if lookup_ad(ads, a["BatchJobID"]) is not None)
-    missing = len(attempts) - found
-    header = ("%d running/held attempts (%d running, %d held) as of %s: %d found in condor_q, %d no longer queued\n"
-               % (len(attempts), running, held, time.strftime("%Y-%m-%d %H:%M:%S"), found, missing))
+    missing = held - found
+    header = ("%d held attempts%s as of %s: %d found in condor_q, %d no longer queued\n"
+               % (held, window, time.strftime("%Y-%m-%d %H:%M:%S"), found, missing))
     entries = [format_entry(a, lookup_ad(ads, a["BatchJobID"])) for a in attempts]
     report = header + "\n" + "\n\n".join(entries) + "\n"
 
@@ -201,7 +224,7 @@ def main():
             sys.exit("scp to %s failed (rc=%s): %s" % (args.send_to, rc, err.strip()[:500]))
         sent_to = args.send_to + os.path.basename(out_path) if args.send_to.endswith(("/", ":")) else args.send_to
         log("sent to %s" % sent_to)
-    write_result(args.result_json, attempts=len(attempts), running=running, held=held, found=found, missing=missing,
+    write_result(args.result_json, attempts=held, running=0, held=held, found=found, missing=missing,
                  path=os.path.abspath(out_path), sent_to=sent_to)
 
 

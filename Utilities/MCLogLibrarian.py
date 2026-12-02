@@ -143,6 +143,13 @@ def build_argv(req, tag, result_json, send_to):
     # --opt=value so a value starting with '-' can never be read as an option
     if (req.get("Kind") or "failed_logs") == "held_reasons":
         argv = [sys.executable, HELD_REASONS, "--tag=" + tag, "--result-json=" + result_json]
+        start, end = req["WindowStart"], req["WindowEnd"]
+        if start and end and start >= end:
+            raise BadRequest("WindowStart must be before WindowEnd")
+        if start:
+            argv.append("--since=" + start.strftime(TIME_FMT))
+        if end:
+            argv.append("--until=" + end.strftime(TIME_FMT))
         if req["AnyHost"]:
             argv.append("--any-host")
         if send_to:
@@ -419,11 +426,10 @@ class Librarian(object):
         if job.kind == "held_reasons":
             n = int(result.get("attempts") or 0)
             if n == 0:
-                msg, path = "no running/held attempts matched", None
+                msg, path = "no held attempts matched", None
             else:
-                msg = ("%d attempts (%d running, %d held), %d found in condor_q, %d no longer queued"
-                       % (n, int(result.get("running") or 0), int(result.get("held") or 0),
-                          int(result.get("found") or 0), int(result.get("missing") or 0)))
+                msg = ("%d held attempts, %d found in condor_q, %d no longer queued"
+                       % (n, int(result.get("found") or 0), int(result.get("missing") or 0)))
                 path = result.get("sent_to") or result.get("path")
             self.finish(cur, job.rid, "done", NAttempts=n, NFilesCopied=0, NFilesMissing=int(result.get("missing") or 0),
                         ResultPath=path, Message=msg)
