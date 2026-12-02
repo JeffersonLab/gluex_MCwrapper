@@ -114,8 +114,9 @@ def fetch_failed(cur, args, since, until, db_now):
            "AND ((a.ExitCode IS NOT NULL AND a.ExitCode != 0) OR a.Status = '6')")
     params = [scan_from, to_id, since, until]
     if not args.any_host:
-        sql += " AND a.SubmitHost = %s"
-        params.append(socket.gethostname())
+        names = sorted({socket.gethostname(), socket.gethostname().split(".")[0], socket.getfqdn()})
+        sql += " AND a.SubmitHost IN (" + ",".join(["%s"] * len(names)) + ")"
+        params += names
     if args.project:
         sql += " AND j.Project_ID IN (" + ",".join(["%s"] * len(args.project)) + ")"
         params += args.project
