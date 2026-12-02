@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 ##########################################################################################################################
 #
-# MCLogLibrarian.py -- fulfil LogRequests rows by running MCFailedLogs.py on this submit host
+# MCLogLibrarian.py -- fulfil LogRequests rows by running MCFailedLogs.py (or MCHeldReasons.py) on this submit host
 #
 #   Polls gluex_mc.LogRequests for 'queued' rows whose SubmitHost is this host, claims each one atomically, turns its
-#   validated columns into an MCFailedLogs.py argument list (never a shell string), runs it in its own work directory
-#   and records the outcome (done/failed, counts, ResultPath = shipped tarball, Message = summary or log tail).
+#   validated columns into an argument list (never a shell string) for MCFailedLogs.py (Kind='failed_logs', the
+#   default) or MCHeldReasons.py (Kind='held_reasons': condor_q's JobStatus/HoldReason for every running/held
+#   attempt), runs it in its own work directory and records the outcome (done/failed, counts, ResultPath = shipped
+#   file, Message = summary or log tail).
 #
 #   * up to --max-parallel requests run at once; each is killed after --max-runtime seconds
-#   * a row set to 'cancelled' while running has its MCFailedLogs process group killed
+#   * a row set to 'cancelled' while running has its process group killed
 #   * on startup, 'running' rows this host claimed earlier (librarian died) are requeued once, then failed
 #   * on SIGTERM/SIGINT running requests are killed and requeued
 #   * heartbeat: one MCLibrarian row per process, LastBeat/Busy updated every poll, Status='Stopped' on clean exit
-#   * cleanup: tarballs of requests this host ran are deleted (ssh rm) --purge-after hours after downloadLogs.php
+#   * cleanup: shipped files of requests this host ran are deleted (ssh rm) --purge-after hours after downloadLogs.php
 #     stamped Downloaded, or --expire-days after completion if never downloaded; Purged records when
 #   * AnalysisRequested rows: once the tarball is shipped, MCAIanalysis.py is run on ANALYSIS_HOST over ssh in the
 #     background and emails its report to RequestedBy@jlab.org (log: <workdir>/R<id>_analysis.log, kept on failure)
@@ -54,6 +56,7 @@ runner_name = pwd.getpwuid(os.getuid())[0]
 MY_HOST = socket.gethostname()
 HOSTNAMES = sorted({MY_HOST, MY_HOST.split(".")[0], socket.getfqdn()})
 FAILED_LOGS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "MCFailedLogs.py")
+HELD_REASONS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "MCHeldReasons.py")
 AI_ANALYSIS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "MCAIanalysis.py")
 ANALYSIS_HOST = "ifarm2401"
 
@@ -68,6 +71,7 @@ PURGE_BATCH = 50
 RESULT_DIR = "REQUESTEDMC_LOGS"  # the only remote directory cleanup will delete from
 TARBALL_RE = re.compile(r"^[A-Za-z0-9_.()+-]+\.tar\.gz$")
 MAIL_RE = re.compile(r"^R\d+_failmail\.log$")
+HELD_RE = re.compile(r"^R\d+_held\.txt$")
 FAIL_MAIL = "/osgpool/halld/" + runner_name + "/REQUESTED_FAIL_MAILS/email_%d.log"  # written by MCDispatcher.py
 LOGS_DEST = runner_name + "@ifarm2401:/group/halld/www/halldweb-rh9/html/REQUESTEDMC_LOGS/"  # = MCFailedLogs.py default
 SSH_TARGET_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.-]*$")
@@ -137,6 +141,13 @@ def json_list(raw, name, conv):
 
 def build_argv(req, tag, result_json, send_to):
     # --opt=value so a value starting with '-' can never be read as an option
+    if (req.get("Kind") or "failed_logs") == "held_reasons":
+        argv = [sys.executable, HELD_REASONS, "--tag=" + tag, "--result-json=" + result_json]
+        if req["AnyHost"]:
+            argv.append("--any-host")
+        if send_to:
+            argv.append("--send-to=" + send_to)
+        return argv
     argv = [sys.executable, FAILED_LOGS, "--tag=" + tag, "--result-json=" + result_json]
     start, end, hours = req["WindowStart"], req["WindowEnd"], req["Hours"]
     if start and end and start >= end:
@@ -217,7 +228,7 @@ def read_json(path):
 
 
 def result_name_ok(name):
-    return bool(TARBALL_RE.match(name) or MAIL_RE.match(name))
+    return bool(TARBALL_RE.match(name) or MAIL_RE.match(name) or HELD_RE.match(name))
 
 
 def mail_name(rid):
@@ -281,6 +292,7 @@ class Job(object):
         self.proc = proc
         self.reqdir = reqdir
         self.requested_by = req["RequestedBy"]
+        self.kind = req.get("Kind") or "failed_logs"
         self.analysis = bool(req.get("AnalysisRequested"))
         try:
             projects = json_list(req["Projects"], "Projects", as_project)
@@ -400,27 +412,45 @@ class Librarian(object):
 
     def complete(self, cur, job, rc):
         result = read_json(job.result_json)
-        if rc == 0 and result is not None:
+        if rc != 0 or result is None:
+            self.finish(cur, job.rid, "failed", Message="%s exited %s (log: %s)\n%s"
+                        % (os.path.basename(HELD_REASONS if job.kind == "held_reasons" else FAILED_LOGS), rc, job.logpath, log_tail(job.logpath)))
+            return
+        if job.kind == "held_reasons":
             n = int(result.get("attempts") or 0)
-            copied = int(result.get("files_local") or 0) + int(result.get("files_dtn") or 0)
-            missing = int(result.get("files_missing") or 0)
-            mail, note = self.ship_fail_mail(cur, job)
             if n == 0:
-                msg, path = "no failed attempts matched", mail
+                msg, path = "no running/held attempts matched", None
             else:
-                msg = "%d attempts, %d files copied, %d missing" % (n, copied, missing)
-                path = result.get("sent_to") or result.get("tarball")
-            self.finish(cur, job.rid, "done", NAttempts=n, NFilesCopied=copied if n else 0, NFilesMissing=missing,
-                        ResultPath=path, Message=msg + note)
+                msg = ("%d attempts (%d running, %d held), %d found in condor_q, %d no longer queued"
+                       % (n, int(result.get("running") or 0), int(result.get("held") or 0),
+                          int(result.get("found") or 0), int(result.get("missing") or 0)))
+                path = result.get("sent_to") or result.get("path")
+            self.finish(cur, job.rid, "done", NAttempts=n, NFilesCopied=0, NFilesMissing=int(result.get("missing") or 0),
+                        ResultPath=path, Message=msg)
             if job.analysis and path:
-                self.start_analysis(cur, job.rid, path, job.requested_by, mail if mail != path else None)
+                self.start_analysis(cur, job.rid, path, job.requested_by)
             elif job.analysis:
                 cur.execute("UPDATE LogRequests SET AnalysisRequested=0 WHERE ID=%s", (job.rid,))
             if not self.args.keep and (n == 0 or result.get("sent_to")):
                 shutil.rmtree(job.reqdir, ignore_errors=True)
+            return
+        n = int(result.get("attempts") or 0)
+        copied = int(result.get("files_local") or 0) + int(result.get("files_dtn") or 0)
+        missing = int(result.get("files_missing") or 0)
+        mail, note = self.ship_fail_mail(cur, job)
+        if n == 0:
+            msg, path = "no failed attempts matched", mail
         else:
-            self.finish(cur, job.rid, "failed", Message="MCFailedLogs.py exited %s (log: %s)\n%s"
-                        % (rc, job.logpath, log_tail(job.logpath)))
+            msg = "%d attempts, %d files copied, %d missing" % (n, copied, missing)
+            path = result.get("sent_to") or result.get("tarball")
+        self.finish(cur, job.rid, "done", NAttempts=n, NFilesCopied=copied if n else 0, NFilesMissing=missing,
+                    ResultPath=path, Message=msg + note)
+        if job.analysis and path:
+            self.start_analysis(cur, job.rid, path, job.requested_by, mail if mail != path else None)
+        elif job.analysis:
+            cur.execute("UPDATE LogRequests SET AnalysisRequested=0 WHERE ID=%s", (job.rid,))
+        if not self.args.keep and (n == 0 or result.get("sent_to")):
+            shutil.rmtree(job.reqdir, ignore_errors=True)
 
     def analysis_failed(self, cur, rid, reason):
         """Stage -1 unless MCAIanalysis.py already recorded its own outcome."""
@@ -607,6 +637,8 @@ def main():
         return
     if not os.path.isfile(FAILED_LOGS):
         sys.exit("MCFailedLogs.py not found next to this script: %s" % FAILED_LOGS)
+    if not os.path.isfile(HELD_REASONS):
+        sys.exit("MCHeldReasons.py not found next to this script: %s" % HELD_REASONS)
     os.makedirs(args.workdir, exist_ok=True)
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)

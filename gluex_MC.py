@@ -678,11 +678,12 @@ def  OSG_add_job(VERBOSE, WORKFLOW, RUNNUM, FILENUM, SCRIPT_TO_RUN, COMMAND, NCO
                 os.environ["BEARER_TOKEN_FILE"]="/var/run/user/10967/bt_u10967"
                 os.environ["XDG_RUNTIME_DIR"]="/run/user/10967"
                 
+                
+                token_str='eval `ssh-agent`; /usr/bin/ssh-add;'
+                agent_kill_str="; ssh-agent -k"
                 # (5/6/26) TEMPORARILY DISABLE SSH KEY AUTH:
-                #token_str='eval `ssh-agent`; /usr/bin/ssh-add;'
-                #agent_kill_str="; ssh-agent -k"
-                token_str=''
-                agent_kill_str=''
+                #token_str=''
+                #agent_kill_str=''
                 print("Submitting: ",token_str+add_command+agent_kill_str)
 
                 jobSubout,jobSuberr=subprocess.Popen(
